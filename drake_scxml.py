@@ -43,7 +43,8 @@ run.  At most one transition fires per step.  Outputs are latched: they keep
 the value of the last assignment and are computed from state only, so they
 have no direct feedthrough from the inputs.
 
-Expressions may use the signal names, ``t``, ``time_in_state``, ``np``,
+Expressions may use the signal names, ``t`` / ``context_time`` (both
+``context.get_time()``), ``time_in_state``, ``np``,
 ``math``, ``RigidTransform``, ``RotationMatrix``, ``RollPitchYaw`` and a few
 safe builtins (abs, min, max, all, any, len, round, sum, bool, int, float).
 """
@@ -91,6 +92,7 @@ _EVAL_GLOBALS = {
     "None": None,
 }
 
+BUILTIN_NAMES = ("t", "time_in_state", "context_time")
 EXTRA_PORTS = ("active_state", "active_state_index", "events")
 
 
@@ -308,6 +310,8 @@ class ScxmlModel:
 
     def _parse_data(self, d):
         name = d.get("id")
+        if name in BUILTIN_NAMES:
+            raise ValueError(f"data '{name}': name is reserved for a built-in")
         t = d.get(_dk("type"), "custom")
         size = max(1, int(d.get(_dk("size"), "1")))
         raw = d.get(_dk("default"))
@@ -322,6 +326,8 @@ class ScxmlModel:
 
     def _parse_assign(self, el, where):
         name = el.get("location", "")
+        if name in BUILTIN_NAMES:
+            raise ValueError(f"{where}: cannot assign built-in '{name}'")
         sig = self.signals.get(name)
         if sig is None:
             raise ValueError(f"{where}: assigns undeclared signal '{name}'")
@@ -489,6 +495,7 @@ class ScxmlStateMachine(LeafSystem):
         ns = dict(fsm["values"])
         ns.update(self._read_inputs(context))
         ns["t"] = t
+        ns["context_time"] = context.get_time()
         ns["time_in_state"] = t - fsm["entry_time"]
         return ns
 

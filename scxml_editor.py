@@ -19,6 +19,11 @@ Workflow
                 Double-click a transition to edit its condition.
                 Mouse wheel = zoom, right-drag = pan, Delete = remove selection.
 * Right panel - inspector: what each state sets its outputs / variables to on entry.
+* Live view   - Ctrl+L (or `--live [values.json]`): follows a running simulation
+                through the snapshots DrakeMap's drake_probe.run_debug() writes to
+                ~/.cache/drake_diagram_viewer/*.values.json.  The active state of the
+                ScxmlStateMachine system glows yellow (other states are dimmed), the last transition taken is
+                orange, and the live input/output values are listed in the Live panel.
 
 File format
 -----------
@@ -37,16 +42,21 @@ Transitions are written in priority order (first match wins).  The `expr`
 attributes are valid Python (numpy as `np`, pydrake RigidTransform /
 RotationMatrix / RollPitchYaw), so a runtime can eval them in a restricted
 namespace.  For dk:mode="const" the JSON in dk:value is authoritative.
-Built-in names usable in expressions: t, time_in_state.
+Built-in names usable in expressions: t, time_in_state, context_time
+(context_time = context.get_time() in Drake; shown as a locked row in the
+Variables table, never written to the datamodel).
 """
 
 from __future__ import annotations
 
+import argparse
 import ast
 import copy
 import json
 import keyword
 import math
+import os
+import time
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -93,6 +103,7 @@ QToolBar::separator {{ background: {C.LINE}; width: 1px; margin: 4px 6px; }}
 QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 4px 9px; }}
 QToolButton:hover {{ background: {C.LINE}; }}
 QToolButton:pressed {{ background: {C.COMMENT}; }}
+QToolButton:checked {{ background: {C.ORANGE}; color: {C.BG}; font-weight: bold; }}
 QMenuBar {{ background: {C.BG_DARKER}; }}
 QMenuBar::item {{ padding: 4px 10px; background: transparent; }}
 QMenuBar::item:selected {{ background: {C.LINE}; border-radius: 4px; }}
@@ -192,6 +203,14 @@ SIZED_TYPES = {"list[bool]", "list[int]", "vector"}
 BUILTIN_NAMES = {
     "t": "simulation time [s]",
     "time_in_state": "time since the current state was entered [s]",
+    "context_time": "Drake context time, context.get_time() [s]",
+}
+# Built-ins shown as locked, read-only rows in the Signals tables:
+# kind -> [(name, type, default text, description)]
+LOCKED_SIGNALS = {
+    "variable": [
+        ("context_time", "float", "context.get_time()", "built-in · read-only"),
+    ],
 }
 ALLOWED_FUNCS = {
     "abs",
@@ -512,6 +531,9 @@ def read_scxml(path) -> tuple[Machine, list[str]]:
             name = d.get("id")
             if not name:
                 continue
+            if name in BUILTIN_NAMES:
+                warnings.append(f"'{name}' is a built-in and was ignored")
+                continue
             t = d.get(_dk("type"), "custom")
             if t not in SIGNAL_TYPES:
                 t = "custom"
@@ -532,6 +554,9 @@ def read_scxml(path) -> tuple[Machine, list[str]]:
 
     def read_assign(el) -> tuple[str, Assignment]:
         name = el.get("location", "")
+        if name in BUILTIN_NAMES:
+            warnings.append(f"Assignment to built-in '{name}' ignored")
+            return None, None
         sig = sigs.get(name)
         if sig is None:
             sig = sigs[name] = SignalDef(name, "variable", "custom")
@@ -561,7 +586,8 @@ def read_scxml(path) -> tuple[Machine, list[str]]:
             if tag == "onentry":
                 for a in (a for a in c if _local(a.tag) == "assign"):
                     n, asg = read_assign(a)
-                    st.assignments[n] = asg
+                    if n is not None:
+                        st.assignments[n] = asg
             elif tag == "transition":
                 target = (c.get("target") or "").split()
                 if not target:
@@ -576,7 +602,8 @@ def read_scxml(path) -> tuple[Machine, list[str]]:
                 )
                 for a in (a for a in c if _local(a.tag) == "assign"):
                     n, asg = read_assign(a)
-                    tr.actions[n] = asg
+                    if n is not None:
+                        tr.actions[n] = asg
                 m.transitions.append(tr)
             elif tag in ("state", "parallel", "final"):
                 warnings.append(
@@ -1043,8 +1070,11 @@ class StateItem(QtWidgets.QGraphicsObject):
         for t in self.transitions:
             t.update_path()
 
-    def set_active(self, on: bool):
+    DIM_OPACITY = 0.45  # inactive states while a live state is highlighted
+
+    def set_active(self, on: bool, dim_others: bool = False):
         self.is_active = on
+        self.setOpacity(self.DIM_OPACITY if (dim_others and not on) else 1.0)
         self.update()
 
     def set_drop_target(self, on: bool):
@@ -1057,8 +1087,8 @@ class StateItem(QtWidgets.QGraphicsObject):
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         r, sel = self.rect(), self.isSelected()
         if self.is_active:
-            glow = QtGui.QColor(C.ORANGE)
-            glow.setAlpha(60)
+            glow = QtGui.QColor(C.YELLOW)
+            glow.setAlpha(70)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(glow)
             p.drawRoundedRect(r.adjusted(-6, -6, 6, 6), 12, 12)
@@ -1070,7 +1100,7 @@ class StateItem(QtWidgets.QGraphicsObject):
         p.fillRect(QRectF(0, 0, self.W, self.HEADER), QtGui.QColor(C.LINE))
         p.restore()
         border = (
-            C.ORANGE
+            C.YELLOW
             if self.is_active
             else C.CYAN
             if self._drop
@@ -1236,7 +1266,7 @@ class TransitionItem(QtWidgets.QGraphicsObject):
         self._shape = QtGui.QPainterPath()
         self._label_rect = QRectF()
         self._prefix = self._text = ""
-        self._hover = False
+        self._hover = self.is_live = False
         self._font = mono_font(8.5)
         self.setFlag(QtWidgets.QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
         self.setAcceptHoverEvents(True)
@@ -1341,8 +1371,10 @@ class TransitionItem(QtWidgets.QGraphicsObject):
     def paint(self, p: QtGui.QPainter, opt, widget=None):
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         sel = self.isSelected()
-        col = QtGui.QColor(C.PINK if sel else C.CYAN if self._hover else C.PURPLE)
-        pen = QtGui.QPen(col, 2.4 if sel else 1.8)
+        col = QtGui.QColor(
+            C.PINK if sel else C.CYAN if self._hover else C.ORANGE if self.is_live else C.PURPLE
+        )
+        pen = QtGui.QPen(col, 2.4 if (sel or self.is_live) else 1.8)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -1365,6 +1397,13 @@ class TransitionItem(QtWidgets.QGraphicsObject):
         always = not self.data.cond.strip() and not self.data.event.strip()
         p.setPen(QtGui.QColor(C.COMMENT if always else C.FG))
         p.drawText(QPointF(x, base), self._text)
+
+    def set_live(self, on: bool):
+        if self.is_live != on:
+            self.is_live = on
+            if on:
+                self.setOpacity(1.0)
+            self.update()
 
     def hoverEnterEvent(self, e):
         self._hover = True
@@ -1800,6 +1839,7 @@ class SignalTable(QtWidgets.QWidget):
         )
         v.addWidget(self.table)
         self._pending = False
+        self._offset = 0
         self._rows: list[SignalDef] = []
         doc.signals_changed.connect(self.schedule_rebuild)
 
@@ -1811,9 +1851,13 @@ class SignalTable(QtWidgets.QWidget):
     def rebuild(self):
         self._pending = False
         self._rows = self.doc.of_kind(self.kind)
+        locked = LOCKED_SIGNALS.get(self.kind, [])
+        self._offset = len(locked)
         self.table.clearContents()
-        self.table.setRowCount(len(self._rows))
-        for r, sig in enumerate(self._rows):
+        self.table.setRowCount(self._offset + len(self._rows))
+        for r, row in enumerate(locked):
+            self._build_locked_row(r, *row)
+        for r, sig in enumerate(self._rows, start=self._offset):
             name = QtWidgets.QLineEdit(sig.name)
             name.setStyleSheet(f"color: {KIND_COLOR[self.kind]};")
             name.editingFinished.connect(lambda sig=sig, w=name: self._rename(sig, w))
@@ -1863,6 +1907,24 @@ class SignalTable(QtWidgets.QWidget):
             self.table.setCellWidget(r, 4, desc)
             self.table.setRowHeight(r, max(34, ve.sizeHint().height() + 8))
 
+    def _build_locked_row(self, r, name, typ, default, desc):
+        tip = f"{name}: {BUILTIN_NAMES.get(name, 'built-in')}. Read-only; usable in expressions."
+        cells = [
+            (name, f"color: {KIND_COLOR[self.kind]}; font-style: italic;", None),
+            (typ, f"color: {C.COMMENT};", None),
+            ("—", f"color: {C.COMMENT};", None),
+            (default, f"color: {C.COMMENT};", mono_font(9)),
+            (desc, f"color: {C.COMMENT}; font-style: italic;", None),
+        ]
+        for c, (text, style, font) in enumerate(cells):
+            lab = QtWidgets.QLabel(text)
+            lab.setStyleSheet(style + " padding-left: 6px;")
+            lab.setToolTip(tip)
+            if font is not None:
+                lab.setFont(font)
+            self.table.setCellWidget(r, c, lab)
+        self.table.setRowHeight(r, 34)
+
     def _rename(self, sig, w: QtWidgets.QLineEdit):
         new = w.text().strip()
         if new == sig.name:
@@ -1888,7 +1950,7 @@ class SignalTable(QtWidgets.QWidget):
                     and fw is not None
                     and (cw is fw or cw.isAncestorOf(fw))
                 ):
-                    return r
+                    return r - self._offset  # negative for locked rows
         return -1
 
     def _add(self):
@@ -1910,7 +1972,7 @@ class SignalTable(QtWidgets.QWidget):
 
     def _move(self, d):
         r = self._focused_row()
-        if r >= 0:
+        if 0 <= r < len(self._rows):
             self.doc.move_signal(self._rows[r], d)
 
 
@@ -1985,7 +2047,7 @@ class StatePanel(QtWidgets.QWidget):
         v.addWidget(
             muted(
                 "Unchecked outputs keep their previous value. "
-                "Expressions may use inputs, variables, t and time_in_state."
+                "Expressions may use inputs, variables, t, time_in_state and context_time."
             )
         )
         v.addStretch()
@@ -2151,6 +2213,362 @@ class Inspector(QtWidgets.QScrollArea):
             self.stack.setCurrentWidget(self.trans)
         else:
             self.stack.setCurrentIndex(0)
+
+
+# =============================================================================
+# Live view: follows a running simulation through the values JSON that
+# DrakeMap's drake_probe.py writes (run_debug(...), i.e. `--debug` mode).
+# =============================================================================
+FSM_SYSTEM_TYPE = "ScxmlStateMachine"
+FSM_EXTRA_PORTS = ("active_state", "active_state_index", "events")
+
+
+def probe_cache_dir() -> Path:
+    """Same location as drake_probe.cache_dir()."""
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "drake_diagram_viewer"
+
+
+def newest_values_file() -> Path | None:
+    d = probe_cache_dir()
+    try:
+        files = [f for f in d.glob("*.values.json") if f.is_file()]
+    except OSError:
+        return None
+    return max(files, key=lambda f: f.stat().st_mtime, default=None)
+
+
+def scxml_state_order(path) -> list[str]:
+    """State ids in document order = the index used by active_state_index."""
+    root = ET.parse(path).getroot()
+    return [c.get("id") for c in root if _local(c.tag) in ("state", "final")]
+
+
+def format_probe_value(d: dict, sig: SignalDef | None = None) -> str:
+    """Human-readable text for one port summary written by drake_probe."""
+    k = d.get("kind")
+    t = sig.type if sig else None
+
+    def num(x):
+        if t in ("bool", "list[bool]"):
+            return "True" if x > 0.5 else "False"
+        if t in ("int", "list[int]"):
+            return str(int(round(x)))
+        return f"{x:.6g}"
+
+    if k == "scalar":
+        return num(d["value"])
+    if k == "array":
+        vals = d.get("values", [])
+        if t in ("bool", "int", "float") and len(vals) == 1:
+            return num(vals[0])
+        txt = ", ".join(num(x) for x in vals) + (", …" if d.get("truncated") else "")
+        return f"[{txt}]"
+    if k == "pose":
+        p = ", ".join(f"{x:.4g}" for x in d["p"])
+        r = ", ".join(f"{math.degrees(x):.4g}" for x in d["rpy"])
+        return f"p[{p}] rpy[{r}]°"
+    if k == "rotation":
+        return "rpy[" + ", ".join(f"{math.degrees(x):.4g}" for x in d["rpy"]) + "]°"
+    if k == "unconnected":
+        return "unconnected" + (
+            f" (default {value_display(sig.type, sig.default)})" if sig else ""
+        )
+    if k == "list":
+        return f"list of {d.get('n', '?')}"
+    if k == "error":
+        return "error: " + d.get("msg", "")
+    if k == "skipped":
+        return "skipped"
+    return d.get("info") or f"<{d.get('type', k)}>"
+
+
+class LivePanel(QtWidgets.QWidget):
+    POLL_MS = 200
+    HISTORY = 200
+
+    def __init__(self, main: "MainWindow"):
+        super().__init__()
+        self.main = main
+        self.explicit_path: Path | None = None  # None = newest file in the cache dir
+        self.path: Path | None = None
+        self._mtime = None
+        self._snap: dict | None = None
+        self._order_cache = (None, None, [])  # (path, mtime, names)
+        self.reset()
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+        lay.addWidget(heading("Live simulation"))
+
+        frow = QtWidgets.QHBoxLayout()
+        self.file_label = muted("")
+        self.file_label.setWordWrap(True)
+        frow.addWidget(self.file_label, 1)
+        b = QtWidgets.QPushButton("Choose…")
+        b.clicked.connect(self._choose)
+        frow.addWidget(b)
+        b = QtWidgets.QPushButton("Auto")
+        b.setToolTip("Use the most recently written *.values.json in the cache directory")
+        b.clicked.connect(self._auto)
+        frow.addWidget(b)
+        lay.addLayout(frow)
+
+        form = QtWidgets.QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self.system = QtWidgets.QComboBox()
+        self.system.setToolTip(f"{FSM_SYSTEM_TYPE} systems found in the snapshot")
+        self.system.currentIndexChanged.connect(lambda *_: self._process(force=True))
+        form.addRow("System", self.system)
+        self.l_time = QtWidgets.QLabel("—")
+        self.l_age = QtWidgets.QLabel("—")
+        self.l_state = QtWidgets.QLabel("—")
+        self.l_state.setStyleSheet(f"color:{C.YELLOW}; font-weight:bold; font-size:12pt;")
+        self.l_in_state = QtWidgets.QLabel("—")
+        form.addRow("Sim time", self.l_time)
+        form.addRow("Updated", self.l_age)
+        form.addRow("Active state", self.l_state)
+        form.addRow("In state for", self.l_in_state)
+        lay.addLayout(form)
+
+        self.follow = QtWidgets.QCheckBox("Follow the active state on the canvas")
+        self.follow.setChecked(True)
+        lay.addWidget(self.follow)
+
+        self.warn = QtWidgets.QLabel()
+        self.warn.setWordWrap(True)
+        self.warn.setStyleSheet(f"color:{C.ORANGE};")
+        self.warn.hide()
+        lay.addWidget(self.warn)
+
+        self.tables = {}
+        for kind, title in (("in", "Inputs"), ("out", "Outputs")):
+            lay.addWidget(heading(title))
+            tw = QtWidgets.QTableWidget(0, 2)
+            tw.horizontalHeader().hide()
+            tw.verticalHeader().hide()
+            tw.horizontalHeader().setSectionResizeMode(
+                0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents
+            )
+            tw.horizontalHeader().setStretchLastSection(True)
+            tw.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            tw.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
+            tw.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            tw.setAlternatingRowColors(True)
+            tw.setShowGrid(False)
+            tw.setFont(mono_font(9))
+            lay.addWidget(tw, 1)
+            self.tables[kind] = tw
+
+        lay.addWidget(heading("History"))
+        self.history = QtWidgets.QListWidget()
+        self.history.setFont(mono_font(9))
+        lay.addWidget(self.history, 1)
+        lay.addWidget(
+            muted(
+                "Fed by DrakeMap's drake_probe.run_debug(). Pass a smaller "
+                "period=… there for faster updates. Variables are not ports, "
+                "so they are not shown."
+            )
+        )
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(self.POLL_MS)
+        self.timer.timeout.connect(self._poll)
+
+    # ------------------------------------------------------------------ control
+    def start(self):
+        self._mtime = None
+        self._poll()
+        self.timer.start()
+
+    def stop(self):
+        self.timer.stop()
+        self.reset()
+
+    def reset(self):
+        """Forget the run (new file loaded / live view off)."""
+        self._last_state = None
+        self._last_time = None
+        self._state_since = None
+        if hasattr(self, "history"):
+            self.history.clear()
+        if hasattr(self.main, "scene"):
+            self.main.set_active_state(None)
+            for t in self.main.scene.transitions:
+                t.set_live(False)
+
+    def _choose(self):
+        start = str(self.path.parent if self.path else probe_cache_dir())
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Probe values file", start, "Probe values (*.values.json *.json)"
+        )
+        if path:
+            self.explicit_path = Path(path)
+            self._mtime = None
+            self.reset()
+            self._poll()
+
+    def _auto(self):
+        self.explicit_path = None
+        self._mtime = None
+        self.reset()
+        self._poll()
+
+    # ------------------------------------------------------------------ polling
+    def _poll(self):
+        path = self.explicit_path or newest_values_file()
+        if path != self.path:
+            self.path, self._mtime = path, None
+            self.reset()
+        if path is None:
+            self.file_label.setText(
+                f"Waiting for {probe_cache_dir()}/*.values.json …\n"
+                "Run your simulation with drake_probe.run_debug()."
+            )
+        else:
+            self.file_label.setText(str(path) + ("" if self.explicit_path else "  (auto)"))
+        if self._snap is not None:
+            age = time.time() - self._snap.get("wall_time", time.time())
+            self.l_age.setText(
+                f"{age:.1f} s ago" if age < 60 else f"{age / 60:.0f} min ago (stale)"
+            )
+        if path is None:
+            return
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            return
+        if mtime == self._mtime:
+            return
+        try:
+            snap = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return  # being replaced; try again next tick
+        self._mtime = mtime
+        self._snap = snap
+        self._process()
+
+    def _state_order(self) -> tuple[list[str], str]:
+        """Names indexed by active_state_index, plus a warning (or '')."""
+        main = self.main
+        scene_names = [s.data.name for s in main.scene.states]
+        if main.path is None:
+            return scene_names, "Unsaved machine: state order may not match the simulation."
+        try:
+            mt = main.path.stat().st_mtime_ns
+            if self._order_cache[:2] != (main.path, mt):
+                self._order_cache = (main.path, mt, scxml_state_order(main.path))
+            names = self._order_cache[2]
+        except (OSError, ET.ParseError):
+            return scene_names, "Could not read the saved file; using canvas order."
+        warn = "Unsaved changes: the simulation runs the saved file." if main.dirty else ""
+        return names, warn
+
+    def _update_systems(self, systems: dict):
+        keys = [k for k, v in systems.items() if v.get("type") == FSM_SYSTEM_TYPE]
+        current = [self.system.itemText(i) for i in range(self.system.count())]
+        if keys == current:
+            return
+        prev = self.system.currentText()
+        sig_names = {s.name for s in self.main.doc.signals}
+
+        def score(k):
+            v = systems[k]
+            return len(sig_names & (set(v.get("inputs", {})) | set(v.get("outputs", {}))))
+
+        self.system.blockSignals(True)
+        self.system.clear()
+        self.system.addItems(keys)
+        if prev in keys:
+            self.system.setCurrentText(prev)
+        elif keys:
+            self.system.setCurrentText(max(keys, key=score))
+        self.system.blockSignals(False)
+
+    def _process(self, force=False):
+        snap = self._snap
+        if snap is None:
+            return
+        systems = snap.get("systems", {})
+        self._update_systems(systems)
+        key = self.system.currentText()
+        warnings = []
+        t = float(snap.get("sim_time", 0.0))
+        self.l_time.setText(f"{t:.3f} s")
+        if self._last_time is not None and t < self._last_time - 1e-9:
+            self.reset()  # simulation restarted
+            self.history.addItem("— restarted —")
+        self._last_time = t
+
+        sysd = systems.get(key)
+        if sysd is None:
+            self.warn.setText(f"No {FSM_SYSTEM_TYPE} system in this snapshot.")
+            self.warn.show()
+            return
+
+        names, w = self._state_order()
+        if w:
+            warnings.append(w)
+        idx_d = sysd.get("outputs", {}).get("active_state_index", {})
+        vals = idx_d.get("values") or ([idx_d["value"]] if "value" in idx_d else [])
+        name = None
+        if not vals:
+            warnings.append("active_state_index is missing from the snapshot.")
+        else:
+            idx = int(round(vals[0]))
+            if 0 <= idx < len(names):
+                name = names[idx]
+            else:
+                warnings.append(f"State index {idx} is out of range for this machine.")
+        by_name = {s.data.name: s for s in self.main.scene.states}
+        if name is not None and name not in by_name:
+            warnings.append(f"State '{name}' is not on the canvas (renamed?).")
+
+        if name != self._last_state:
+            for tr in self.main.scene.transitions:
+                tr.set_live(
+                    tr.src.data.name == self._last_state and tr.dst.data.name == name
+                )
+            self._state_since = t
+            if name is not None:
+                self.history.insertItem(0, f"{t:10.3f} s  →  {name}")
+                while self.history.count() > self.HISTORY:
+                    self.history.takeItem(self.history.count() - 1)
+            self._last_state = name
+        self.main.set_active_state(name)
+        self.l_state.setText(name or "—")
+        self.l_in_state.setText(
+            f"≥ {t - self._state_since:.3f} s" if self._state_since is not None else "—"
+        )
+        if name in by_name and self.follow.isChecked():
+            self.main.view.ensureVisible(by_name[name], 60, 60)
+
+        sigs = {s.name: s for s in self.main.doc.signals}
+        for kind, which in (("in", "inputs"), ("out", "outputs")):
+            ports = [
+                (n, d) for n, d in sysd.get(which, {}).items() if n not in FSM_EXTRA_PORTS
+            ]
+            tw = self.tables[kind]
+            tw.setRowCount(len(ports))
+            for r, (n, d) in enumerate(ports):
+                sig = sigs.get(n)
+                a = QtWidgets.QTableWidgetItem(n)
+                a.setForeground(
+                    QtGui.QColor(KIND_COLOR.get(sig.kind, C.FG) if sig else C.COMMENT)
+                )
+                b = QtWidgets.QTableWidgetItem(format_probe_value(d, sig))
+                b.setToolTip(b.text())
+                if d.get("kind") in ("unconnected", "skipped"):
+                    b.setForeground(QtGui.QColor(C.COMMENT))
+                elif d.get("kind") == "error":
+                    b.setForeground(QtGui.QColor(C.RED))
+                tw.setItem(r, 0, a)
+                tw.setItem(r, 1, b)
+
+        self.warn.setText("\n".join(warnings))
+        self.warn.setVisible(bool(warnings))
 
 
 # =============================================================================
@@ -2362,16 +2780,23 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.signals_panel = SignalsPanel(self.doc)
         self.inspector = Inspector(self)
+        self.live = LivePanel(self)
+        live_scroll = QtWidgets.QScrollArea()
+        live_scroll.setWidgetResizable(True)
+        live_scroll.setWidget(self.live)
         for title, w, area in (
             ("Signals", self.signals_panel, Qt.DockWidgetArea.LeftDockWidgetArea),
             ("Inspector", self.inspector, Qt.DockWidgetArea.RightDockWidgetArea),
+            ("Live", live_scroll, Qt.DockWidgetArea.RightDockWidgetArea),
         ):
             dock = QtWidgets.QDockWidget(title)
             dock.setWidget(w)
             dock.setFeatures(
                 QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable
                 | QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetFloatable
+                | QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetClosable
             )
+            dock.setObjectName(f"dock_{title.lower()}")
             self.addDockWidget(area, dock)
             setattr(self, f"dock_{title.lower()}", dock)
         self.resizeDocks(
@@ -2379,6 +2804,8 @@ class MainWindow(QtWidgets.QMainWindow):
             [620, 470],
             Qt.Orientation.Horizontal,
         )
+        self.tabifyDockWidget(self.dock_inspector, self.dock_live)
+        self.dock_live.hide()
 
         self.scene.modified.connect(self.set_dirty)
         self.doc.modified.connect(self.set_dirty)
@@ -2401,7 +2828,8 @@ class MainWindow(QtWidgets.QMainWindow):
     # actions ------------------------------------------------------------
     def _act(self, text, slot, shortcut=None, tip=None, view_only=False):
         a = QtGui.QAction(text, self)
-        a.triggered.connect(slot)
+        if slot is not None:
+            a.triggered.connect(slot)
         if shortcut:
             a.setShortcut(QtGui.QKeySequence(shortcut))
             if view_only:
@@ -2440,6 +2868,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.a_check = self._act(
             "Check machine", self.show_issues, "Ctrl+K", "Validate the state machine"
         )
+        self.a_live = self._act(
+            "● Live",
+            None,
+            "Ctrl+L",
+            "Live view: follow a running simulation via drake_probe (Ctrl+L)",
+        )
+        self.a_live.setCheckable(True)
+        self.a_live.toggled.connect(self.set_live)
 
         mb = self.menuBar()
         m = mb.addMenu("&File")
@@ -2458,8 +2894,27 @@ class MainWindow(QtWidgets.QMainWindow):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("&View")
         m.addAction(self.a_fit)
-        m.addAction(self.dock_signals.toggleViewAction())
-        m.addAction(self.dock_inspector.toggleViewAction())
+        m.addSeparator()
+        for i, (dock, label) in enumerate(
+            (
+                (self.dock_signals, "Signals panel"),
+                (self.dock_inspector, "Inspector panel"),
+                (self.dock_live, "Live panel"),
+            ),
+            start=1,
+        ):
+            a = dock.toggleViewAction()
+            a.setText(label)
+            a.setShortcut(QtGui.QKeySequence(f"Ctrl+{i}"))
+            self.addAction(a)  # shortcut works even while the menu is closed
+            m.addAction(a)
+        self.a_panels = self._act(
+            "Hide all panels", self.toggle_panels, "Ctrl+H", "Hide / restore all side panels"
+        )
+        self.addAction(self.a_panels)
+        m.addAction(self.a_panels)
+        m.addSeparator()
+        m.addAction(self.a_live)
 
         tb = self.addToolBar("Main")
         tb.setMovable(False)
@@ -2473,6 +2928,8 @@ class MainWindow(QtWidgets.QMainWindow):
             None,
             self.a_fit,
             self.a_check,
+            None,
+            self.a_live,
         ):
             tb.addSeparator() if a is None else tb.addAction(a)
 
@@ -2624,10 +3081,41 @@ class MainWindow(QtWidgets.QMainWindow):
             m.addAction(self.a_fit)
         m.exec(global_pos)
 
+    def _docks(self):
+        return [self.dock_signals, self.dock_inspector, self.dock_live]
+
+    def toggle_panels(self):
+        """Hide every visible side panel, or bring back the ones last hidden."""
+        visible = [d for d in self._docks() if d.isVisible()]
+        if visible:
+            self._hidden_docks = visible
+            for d in visible:
+                d.hide()
+        else:
+            for d in getattr(self, "_hidden_docks", None) or [
+                self.dock_signals,
+                self.dock_inspector,
+            ]:
+                d.show()
+
+    def set_live(self, on: bool):
+        if self.a_live.isChecked() != on:
+            self.a_live.setChecked(on)  # re-enters via toggled
+            return
+        self.dock_live.setVisible(on)
+        if on:
+            self.dock_live.raise_()
+            self.live.start()
+        else:
+            self.live.stop()
+
     def set_active_state(self, name: str | None):
         """Hook for live monitoring: highlight the state the running system is in."""
+        dim = any(s.data.name == name for s in self.scene.states)
         for s in self.scene.states:
-            s.set_active(s.data.name == name)
+            s.set_active(s.data.name == name, dim_others=dim)
+        for t in self.scene.transitions:
+            t.setOpacity(StateItem.DIM_OPACITY if (dim and not t.is_live) else 1.0)
 
     # files --------------------------------------------------------------
     def export_machine(self) -> Machine:
@@ -2648,6 +3136,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def load_machine(self, m: Machine):
         self._loading = True
+        self.live.reset()
         self.scene.clear_all()
         self.doc.signals = m.signals
         by_name = {}
@@ -2790,9 +3279,24 @@ def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("SCXML State Machine Editor")
     apply_theme(app)
+    ap = argparse.ArgumentParser(description="SCXML state machine editor")
+    ap.add_argument("file", nargs="?", help="SCXML file to open")
+    ap.add_argument(
+        "--live",
+        nargs="?",
+        const="",
+        metavar="VALUES_JSON",
+        help="start in live view; optionally the drake_probe values file "
+        "(default: newest in ~/.cache/drake_diagram_viewer)",
+    )
+    args = ap.parse_args(app.arguments()[1:])
     w = MainWindow()
-    if len(sys.argv) > 1:
-        w.open_file(sys.argv[1])
+    if args.file:
+        w.open_file(args.file)
+    if args.live is not None:
+        if args.live:
+            w.live.explicit_path = Path(args.live).expanduser()
+        w.set_live(True)
     w.show()
     sys.exit(app.exec())
 
