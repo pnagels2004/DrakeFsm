@@ -2,7 +2,7 @@
 <scxml xmlns="http://www.w3.org/2005/07/scxml" xmlns:dk="urn:drake-scxml-editor:1" version="1.0" datamodel="python" name="example_state_machine" initial="IDLE">
   <datamodel>
     <data id="start" expr="False" dk:kind="input" dk:type="bool" dk:default="false" />
-    <data id="motor_enable" expr="False" dk:kind="output" dk:type="bool" dk:default="false" />
+    <data id="motor_enable" expr="np.array([0.0])" dk:kind="output" dk:type="vector" dk:size="1" dk:default="[0.0]" />
     <data id="motor_dir" expr="False" dk:kind="output" dk:type="bool" dk:default="false" />
     <data id="motor_speed" expr="0.0" dk:kind="output" dk:type="float" dk:default="0.0" />
     <data id="time" expr="0.0" dk:kind="variable" dk:type="float" dk:default="0.0" />
@@ -12,7 +12,7 @@
   </state>
   <state id="Starting" dk:x="10" dk:y="-110">
     <onentry>
-      <assign location="motor_enable" expr="True" dk:mode="const" dk:value="true" />
+      <assign location="motor_enable" expr="np.array([1.0])" dk:mode="const" dk:value="[1.0]" />
       <assign location="motor_dir" expr="True" dk:mode="const" dk:value="true" />
       <assign location="motor_speed" expr="0.0" dk:mode="const" dk:value="0.0" />
     </onentry>

@@ -1,0 +1,545 @@
+"""
+Drake LeafSystem that runs a state machine straight from an SCXML file
+written by scxml_editor.py.
+
+    from drake_scxml import ScxmlStateMachine
+    fsm = builder.AddSystem(ScxmlStateMachine("machine.scxml", period=1e-3))
+
+Everything is generated from the file:
+
+* every ``dk:kind="input"``  signal becomes an input port,
+* every ``dk:kind="output"`` signal becomes an output port,
+* every ``dk:kind="variable"`` signal lives in the system's abstract state,
+* two extra outputs report the active state: ``active_state`` (str, abstract)
+  and ``active_state_index`` (vector of size 1, index in document order).
+
+Port types
+----------
+bool                        -> abstract port, Value[bool]
+int / float                 -> vector port of size 1
+vector / list[bool] / list[int] -> vector port of dk:size (list[bool]: >0.5 is True)
+string                      -> abstract port, Value[str]
+RigidTransform              -> abstract port, Value[RigidTransform]
+RotationMatrix              -> abstract port, Value[RotationMatrix]
+custom                      -> abstract port, Value[object]
+
+Pass ``abstract_ports=True`` (all signals) or ``abstract_ports={"name", ...}``
+to get abstract ports for the vector-typed signals as well:
+
+float -> Value[float]     int / vector / list[...] -> Value[object]
+
+Unconnected input ports read as the signal's default value.  If any
+transition uses ``event="..."``, an extra abstract input port ``events``
+(Value[object], an iterable of event names active during the step) is added;
+unconnected it means "no events".
+
+Semantics
+---------
+The machine is stepped by a periodic unrestricted update (``period``).  On
+each step the transitions of the active state are checked in document order;
+the first whose ``cond`` is true (empty = always) and whose event (if any) is
+present fires: its <assign> actions run, then the target's <onentry> assigns
+run.  At most one transition fires per step.  Outputs are latched: they keep
+the value of the last assignment and are computed from state only, so they
+have no direct feedthrough from the inputs.
+
+Expressions may use the signal names, ``t``, ``time_in_state``, ``np``,
+``math``, ``RigidTransform``, ``RotationMatrix``, ``RollPitchYaw`` and a few
+safe builtins (abs, min, max, all, any, len, round, sum, bool, int, float).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+from pydrake.common.value import AbstractValue, Value
+from pydrake.math import RigidTransform, RollPitchYaw, RotationMatrix
+from pydrake.systems.framework import BasicVector, EventStatus, LeafSystem
+
+DK_NS = "urn:drake-scxml-editor:1"
+
+VECTOR_TYPES = {"int", "float", "vector", "list[bool]", "list[int]"}
+SIZED_TYPES = {"vector", "list[bool]", "list[int]"}
+ABSTRACT_TYPES = {
+    "bool": bool,
+    "string": str,
+    "RigidTransform": RigidTransform,
+    "RotationMatrix": RotationMatrix,
+    "custom": object,
+}
+# Value[] type used when a normally vector-valued signal is forced abstract.
+# (pydrake has no Value[int]; AbstractValue.Make(1) also gives Value[object].)
+SCALAR_ABSTRACT_TYPES = {"float": float}
+
+_SAFE_BUILTINS = {
+    f.__name__: f for f in (abs, min, max, all, any, len, round, sum, bool, int, float)
+}
+_EVAL_GLOBALS = {
+    "__builtins__": _SAFE_BUILTINS,
+    "np": np,
+    "math": math,
+    "RigidTransform": RigidTransform,
+    "RotationMatrix": RotationMatrix,
+    "RollPitchYaw": RollPitchYaw,
+    "True": True,
+    "False": False,
+    "None": None,
+}
+
+EXTRA_PORTS = ("active_state", "active_state_index", "events")
+
+
+def _dk(a):
+    return f"{{{DK_NS}}}{a}"
+
+
+def _local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+# =============================================================================
+# Parsed model
+# =============================================================================
+@dataclass
+class Signal:
+    name: str
+    kind: str  # input | output | variable
+    type: str
+    size: int
+    default: object  # python value of the right type
+
+    @property
+    def is_vector(self):
+        return self.type in VECTOR_TYPES
+
+    @property
+    def vector_size(self):
+        return self.size if self.type in SIZED_TYPES else 1
+
+
+@dataclass
+class Expr:
+    source: str
+    code: object
+    where: str
+
+    def __call__(self, ns):
+        try:
+            return eval(self.code, _EVAL_GLOBALS, ns)
+        except Exception as e:
+            raise RuntimeError(
+                f"{self.where}: error evaluating {self.source!r}: {e}"
+            ) from e
+
+
+@dataclass
+class Assign:
+    signal: str
+    value: object = None  # constant (already converted), or
+    expr: Expr | None = None  # expression evaluated at run time
+
+
+@dataclass
+class Transition:
+    source: str
+    target: str
+    cond: Expr | None
+    event: str
+    actions: list[Assign] = field(default_factory=list)
+
+
+@dataclass
+class State:
+    name: str
+    onentry: list[Assign] = field(default_factory=list)
+    transitions: list[Transition] = field(default_factory=list)
+
+
+def _compile(src, where):
+    return Expr(src, compile(src, f"<{where}>", "eval"), where)
+
+
+def _value_from_json(t, v, size, where):
+    """Convert a dk:default / dk:value JSON value to the runtime python value."""
+    if t == "bool":
+        return bool(v)
+    if t == "int":
+        return int(v)
+    if t == "float":
+        return float(v)
+    if t == "string":
+        return str(v)
+    if t == "list[bool]":
+        return [bool(x) for x in v]
+    if t == "list[int]":
+        return [int(x) for x in v]
+    if t == "vector":
+        return np.asarray(v, dtype=float).reshape(size)
+    if t == "RigidTransform":
+        return RigidTransform(
+            RollPitchYaw(np.deg2rad(v["rpy_deg"])), np.asarray(v["xyz"], float)
+        )
+    if t == "RotationMatrix":
+        return RotationMatrix(RollPitchYaw(np.deg2rad(v["rpy_deg"])))
+    # custom: the value is a python expression string
+    return _compile(str(v), where)({})
+
+
+def _coerce(sig: Signal, v):
+    """Make an evaluated expression result conform to the signal's type."""
+    t = sig.type
+    if t == "bool":
+        return bool(v)
+    if t == "int":
+        return int(v)
+    if t == "float":
+        return float(v)
+    if t == "string":
+        return str(v)
+    if t == "list[bool]":
+        return [bool(x) for x in np.ravel(v)]
+    if t == "list[int]":
+        return [int(x) for x in np.ravel(v)]
+    if t == "vector":
+        a = np.asarray(v, dtype=float).ravel()
+        if a.size == 1 and sig.size > 1:
+            a = np.full(sig.size, a[0])
+        if a.size != sig.size:
+            raise ValueError(
+                f"'{sig.name}' expects a vector of size {sig.size}, got {a.size}"
+            )
+        return a
+    return v
+
+
+def _to_vector(sig: Signal, v):
+    a = np.asarray(v, dtype=float).ravel()
+    if a.size != sig.vector_size:
+        raise ValueError(f"'{sig.name}' expects size {sig.vector_size}, got {a.size}")
+    return a
+
+
+def _from_vector(sig: Signal, x):
+    x = np.asarray(x, dtype=float)
+    t = sig.type
+    if t == "bool":
+        return bool(x[0] > 0.5)
+    if t == "int":
+        return int(round(x[0]))
+    if t == "float":
+        return float(x[0])
+    if t == "list[bool]":
+        return [bool(v > 0.5) for v in x]
+    if t == "list[int]":
+        return [int(round(v)) for v in x]
+    return x.copy()
+
+
+class ScxmlModel:
+    """Plain-python parse of an SCXML file (no Drake / Qt dependencies)."""
+
+    def __init__(self, path):
+        root = ET.parse(path).getroot()
+        if _local(root.tag) != "scxml":
+            raise ValueError(f"{path}: root element is not <scxml>")
+        self.name = root.get("name") or Path(path).stem
+        self.signals: dict[str, Signal] = {}
+
+        for dm in (c for c in root if _local(c.tag) == "datamodel"):
+            for d in (c for c in dm if _local(c.tag) == "data"):
+                self._parse_data(d)
+
+        self.states: dict[str, State] = {}
+        for el in (c for c in root if _local(c.tag) in ("state", "final")):
+            st = State(el.get("id"))
+            for c in el:
+                tag = _local(c.tag)
+                if tag == "onentry":
+                    st.onentry += [
+                        self._parse_assign(a, f"state {st.name} onentry")
+                        for a in c
+                        if _local(a.tag) == "assign"
+                    ]
+                elif tag == "transition":
+                    target = (c.get("target") or "").split()
+                    if not target:
+                        continue
+                    where = f"transition {st.name} -> {target[0]}"
+                    cond = c.get("cond", "").strip()
+                    st.transitions.append(
+                        Transition(
+                            st.name,
+                            target[0],
+                            _compile(cond, where + " cond") if cond else None,
+                            c.get("event", "").strip(),
+                            [
+                                self._parse_assign(a, where)
+                                for a in c
+                                if _local(a.tag) == "assign"
+                            ],
+                        )
+                    )
+                elif tag in ("state", "parallel", "final"):
+                    raise ValueError(
+                        f"Nested states are not supported (inside '{st.name}')"
+                    )
+            self.states[st.name] = st
+        if not self.states:
+            raise ValueError(f"{path}: no states")
+        for st in self.states.values():
+            for tr in st.transitions:
+                if tr.target not in self.states:
+                    raise ValueError(
+                        f"Transition {tr.source} -> {tr.target}: unknown target"
+                    )
+
+        init = (root.get("initial") or "").split()
+        self.initial = init[0] if init else next(iter(self.states))
+        if self.initial not in self.states:
+            raise ValueError(f"Initial state '{self.initial}' does not exist")
+        self.uses_events = any(
+            tr.event for st in self.states.values() for tr in st.transitions
+        )
+
+    def _parse_data(self, d):
+        name = d.get("id")
+        t = d.get(_dk("type"), "custom")
+        size = max(1, int(d.get(_dk("size"), "1")))
+        raw = d.get(_dk("default"))
+        where = f"data '{name}'"
+        if raw is not None:
+            default = _value_from_json(t, json.loads(raw), size, where)
+        else:  # plain SCXML: evaluate expr
+            default = _compile(d.get("expr", "None"), where)({})
+        self.signals[name] = Signal(
+            name, d.get(_dk("kind"), "variable"), t, size, default
+        )
+
+    def _parse_assign(self, el, where):
+        name = el.get("location", "")
+        sig = self.signals.get(name)
+        if sig is None:
+            raise ValueError(f"{where}: assigns undeclared signal '{name}'")
+        if sig.kind == "input":
+            raise ValueError(f"{where}: cannot assign input '{name}'")
+        where = f"{where}, '{name}'"
+        raw = el.get(_dk("value"))
+        if el.get(_dk("mode")) == "const" and raw is not None:
+            return Assign(
+                name, value=_value_from_json(sig.type, json.loads(raw), sig.size, where)
+            )
+        return Assign(name, expr=_compile(el.get("expr", "None"), where))
+
+    def of_kind(self, kind):
+        return [s for s in self.signals.values() if s.kind == kind]
+
+
+# =============================================================================
+# Drake system
+# =============================================================================
+class ScxmlStateMachine(LeafSystem):
+    """See module docstring."""
+
+    def __init__(self, scxml_path, period: float = 1e-3, abstract_ports=False):
+        """
+        abstract_ports: False (default) -> int/float/vector/list signals
+            get vector ports (bool is always Value[bool]); True -> every signal gets an abstract port;
+            or an iterable of signal names that should get abstract ports.
+        """
+        super().__init__()
+        self.model = m = ScxmlModel(scxml_path)
+        if isinstance(abstract_ports, bool):
+            self._abstract = set(m.signals) if abstract_ports else set()
+        else:
+            self._abstract = set(abstract_ports)
+            unknown = self._abstract - set(m.signals)
+            if unknown:
+                raise ValueError(f"abstract_ports: unknown signal(s) {sorted(unknown)}")
+        self.set_name(m.name)
+        self.state_names = list(m.states)
+
+        clash = set(EXTRA_PORTS) & set(m.signals)
+        if clash:
+            raise ValueError(
+                f"Signal name(s) {sorted(clash)} clash with built-in port names"
+            )
+
+        # --- inputs ---------------------------------------------------------
+        self._inputs = []
+        for sig in m.of_kind("input"):
+            if self._is_vector_port(sig):
+                port = self.DeclareVectorInputPort(sig.name, sig.vector_size)
+            else:
+                port = self.DeclareAbstractInputPort(sig.name, self._make_value(sig))
+            self._inputs.append((sig, port))
+        self._events_port = (
+            self.DeclareAbstractInputPort("events", Value[object](()))
+            if m.uses_events
+            else None
+        )
+
+        # --- state ----------------------------------------------------------
+        # One abstract state holding the whole machine:
+        # {"active": str, "entry_time": float, "values": {signal: value}}
+        self._state_index = self.DeclareAbstractState(
+            Value[object](self._default_fsm_state())
+        )
+        ticket = {self.abstract_state_ticket(self._state_index)}
+
+        # --- outputs --------------------------------------------------------
+        for sig in m.of_kind("output"):
+            if self._is_vector_port(sig):
+                self.DeclareVectorOutputPort(
+                    sig.name,
+                    sig.vector_size,
+                    self._make_vector_calc(sig),
+                    prerequisites_of_calc=ticket,
+                )
+            else:
+                self.DeclareAbstractOutputPort(
+                    sig.name,
+                    lambda s=sig: self._make_value(s),
+                    self._make_abstract_calc(sig),
+                    prerequisites_of_calc=ticket,
+                )
+        self.DeclareAbstractOutputPort(
+            "active_state",
+            lambda: Value[str](""),
+            lambda ctx, out: out.set_value(self._fsm(ctx)["active"]),
+            prerequisites_of_calc=ticket,
+        )
+        self.DeclareVectorOutputPort(
+            "active_state_index",
+            1,
+            lambda ctx, out: out.SetFromVector(
+                [self.state_names.index(self._fsm(ctx)["active"])]
+            ),
+            prerequisites_of_calc=ticket,
+        )
+
+        # --- events ---------------------------------------------------------
+        self.DeclareInitializationUnrestrictedUpdateEvent(self._on_initialize)
+        self.DeclarePeriodicUnrestrictedUpdateEvent(period, 0.0, self._on_step)
+
+    # ------------------------------------------------------------------ ports
+    def _is_vector_port(self, sig):
+        return sig.is_vector and sig.name not in self._abstract
+
+    def _abstract_cls(self, sig):
+        if sig.type in ABSTRACT_TYPES:
+            return ABSTRACT_TYPES[sig.type]
+        return SCALAR_ABSTRACT_TYPES.get(sig.type, object)
+
+    def _make_value(self, sig):
+        return Value[self._abstract_cls(sig)](sig.default)
+
+    # ------------------------------------------------------------------ state
+    def _default_fsm_state(self):
+        m = self.model
+        values = {s.name: s.default for s in m.signals.values() if s.kind != "input"}
+        # Pre-apply constant entry assignments of the initial state so the
+        # default context already looks sensible before initialization.
+        for a in m.states[m.initial].onentry:
+            if a.expr is None:
+                values[a.signal] = a.value
+        return {"active": m.initial, "entry_time": 0.0, "values": values}
+
+    def _fsm(self, context):
+        return context.get_abstract_state(self._state_index).get_value()
+
+    def get_active_state(self, context) -> str:
+        return self._fsm(context)["active"]
+
+    def get_value(self, context, name):
+        """Current value of an output or variable."""
+        return self._fsm(context)["values"][name]
+
+    # ---------------------------------------------------------------- outputs
+    def _make_vector_calc(self, sig):
+        def calc(context, out: BasicVector):
+            out.SetFromVector(_to_vector(sig, self._fsm(context)["values"][sig.name]))
+
+        return calc
+
+    def _make_abstract_calc(self, sig):
+        def calc(context, out):
+            out.set_value(self._fsm(context)["values"][sig.name])
+
+        return calc
+
+    # --------------------------------------------------------------- stepping
+    def _read_inputs(self, context):
+        ns = {}
+        for sig, port in self._inputs:
+            if not port.HasValue(context):
+                ns[sig.name] = sig.default
+            elif self._is_vector_port(sig):
+                ns[sig.name] = _from_vector(sig, port.Eval(context))
+            else:
+                ns[sig.name] = _coerce(sig, port.Eval(context))
+        return ns
+
+    def _namespace(self, context, fsm):
+        t = context.get_time()
+        ns = dict(fsm["values"])
+        ns.update(self._read_inputs(context))
+        ns["t"] = t
+        ns["time_in_state"] = t - fsm["entry_time"]
+        return ns
+
+    def _run_assigns(self, assigns, ns, values):
+        for a in assigns:
+            v = (
+                a.value
+                if a.expr is None
+                else _coerce(self.model.signals[a.signal], a.expr(ns))
+            )
+            values[a.signal] = v
+            ns[a.signal] = v  # later assigns see earlier ones
+
+    def _enter(self, name, ns, values, t):
+        ns["time_in_state"] = 0.0
+        self._run_assigns(self.model.states[name].onentry, ns, values)
+        return {"active": name, "entry_time": t, "values": values}
+
+    def _on_initialize(self, context, state):
+        fsm = {
+            "active": self.model.initial,
+            "entry_time": context.get_time(),
+            "values": {
+                s.name: s.default
+                for s in self.model.signals.values()
+                if s.kind != "input"
+            },
+        }
+        ns = self._namespace(context, fsm)
+        new = self._enter(
+            self.model.initial, ns, dict(fsm["values"]), context.get_time()
+        )
+        state.get_mutable_abstract_state(self._state_index).set_value(new)
+        return EventStatus.Succeeded()
+
+    def _on_step(self, context, state):
+        fsm = self._fsm(context)
+        ns = self._namespace(context, fsm)
+        events = set()
+        if self._events_port is not None and self._events_port.HasValue(context):
+            ev = self._events_port.Eval(context)
+            events = {ev} if isinstance(ev, str) else set(ev or ())
+
+        for tr in self.model.states[fsm["active"]].transitions:
+            if tr.event and tr.event not in events:
+                continue
+            if tr.cond is not None and not tr.cond(ns):
+                continue
+            values = dict(fsm["values"])
+            self._run_assigns(tr.actions, ns, values)
+            new = self._enter(tr.target, ns, values, context.get_time())
+            state.get_mutable_abstract_state(self._state_index).set_value(new)
+            return EventStatus.Succeeded()
+        return EventStatus.DidNothing()
