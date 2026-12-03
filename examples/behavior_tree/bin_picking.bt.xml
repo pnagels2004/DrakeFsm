@@ -1,0 +1,94 @@
+<?xml version='1.0' encoding='utf-8'?>
+<root xmlns:dk="urn:drake-scxml-editor:1" BTCPP_format="4" main_tree_to_execute="bin_picking" dk:on_finish="restart">
+  <dk:datamodel>
+    <dk:data id="start" expr="False" dk:kind="input" dk:type="bool" dk:default="false" dk:description="Meshcat 'Start / Stop' toggle" />
+    <dk:data id="estop" expr="False" dk:kind="input" dk:type="bool" dk:default="false" dk:description="Meshcat 'Emergency stop' toggle" />
+    <dk:data id="X_WE" expr="RigidTransform(RollPitchYaw(np.deg2rad([0.0, 0.0, 0.0])), [0.0, 0.0, 0.0])" dk:kind="input" dk:type="RigidTransform" dk:default="{&quot;xyz&quot;: [0.0, 0.0, 0.0], &quot;rpy_deg&quot;: [0.0, 0.0, 0.0]}" dk:description="measured grasp point (between the fingertips)" />
+    <dk:data id="gripper_width" expr="0.0" dk:kind="input" dk:type="float" dk:default="0.0" dk:description="measured finger opening [m]" />
+    <dk:data id="scan_done" expr="0" dk:kind="input" dk:type="int" dk:default="0" dk:description="scan_request the grasp results below belong to" />
+    <dk:data id="grasp_A" expr="RigidTransform(RollPitchYaw(np.deg2rad([0.0, 0.0, 0.0])), [0.0, 0.0, 0.0])" dk:kind="input" dk:type="RigidTransform" dk:default="{&quot;xyz&quot;: [0.0, 0.0, 0.0], &quot;rpy_deg&quot;: [0.0, 0.0, 0.0]}" dk:description="best grasp (pose of the grasp point) in bin A" />
+    <dk:data id="cost_A" expr="0.0" dk:kind="input" dk:type="float" dk:default="0.0" dk:description="its cost; inf = no grasp found (bin empty?)" />
+    <dk:data id="grasp_B" expr="RigidTransform(RollPitchYaw(np.deg2rad([0.0, 0.0, 0.0])), [0.0, 0.0, 0.0])" dk:kind="input" dk:type="RigidTransform" dk:default="{&quot;xyz&quot;: [0.0, 0.0, 0.0], &quot;rpy_deg&quot;: [0.0, 0.0, 0.0]}" dk:description="best grasp in bin B" />
+    <dk:data id="cost_B" expr="0.0" dk:kind="input" dk:type="float" dk:default="0.0" dk:description="its cost; inf = no grasp found" />
+    <dk:data id="X_target" expr="RigidTransform(RollPitchYaw(np.deg2rad([-179.52, -0.0, 44.16])), [0.3038, -0.3128, 0.4234])" dk:kind="output" dk:type="RigidTransform" dk:default="{&quot;xyz&quot;: [0.3038, -0.3128, 0.4234], &quot;rpy_deg&quot;: [-179.52, -0.0, 44.16]}" dk:description="commanded grasp point pose" />
+    <dk:data id="gripper_cmd" expr="0.107" dk:kind="output" dk:type="float" dk:default="0.107" dk:description="commanded finger opening [m]" />
+    <dk:data id="scan_request" expr="0" dk:kind="output" dk:type="int" dk:default="0" dk:description="increase to ask for new grasps" />
+    <dk:data id="picked" expr="0" dk:kind="output" dk:type="int" dk:default="0" dk:description="objects moved so far" />
+    <dk:data id="X_home" expr="RigidTransform(RollPitchYaw(np.deg2rad([-179.52, -0.0, 44.16])), [0.3038, -0.3128, 0.4234])" dk:kind="variable" dk:type="RigidTransform" dk:default="{&quot;xyz&quot;: [0.3038, -0.3128, 0.4234], &quot;rpy_deg&quot;: [-179.52, -0.0, 44.16]}" dk:description="scan pose: out of the cameras' view" />
+    <dk:data id="X_drop_A" expr="RigidTransform(RollPitchYaw(np.deg2rad([180.0, 0.0, 44.16])), [0.5, 0.05, 0.45])" dk:kind="variable" dk:type="RigidTransform" dk:default="{&quot;xyz&quot;: [0.5, 0.05, 0.45], &quot;rpy_deg&quot;: [180.0, 0.0, 44.16]}" dk:description="drop pose above bin A" />
+    <dk:data id="X_drop_B" expr="RigidTransform(RollPitchYaw(np.deg2rad([180.0, 0.0, 44.16])), [0.05, -0.55, 0.45])" dk:kind="variable" dk:type="RigidTransform" dk:default="{&quot;xyz&quot;: [0.05, -0.55, 0.45], &quot;rpy_deg&quot;: [180.0, 0.0, 44.16]}" dk:description="drop pose above bin B" />
+    <dk:data id="X_grasp" expr="RigidTransform(RollPitchYaw(np.deg2rad([0.0, 0.0, 0.0])), [0.0, 0.0, 0.0])" dk:kind="variable" dk:type="RigidTransform" dk:default="{&quot;xyz&quot;: [0.0, 0.0, 0.0], &quot;rpy_deg&quot;: [0.0, 0.0, 0.0]}" dk:description="the grasp being executed" />
+    <dk:data id="from_a" expr="True" dk:kind="variable" dk:type="bool" dk:default="true" dk:description="picking from bin A (into B), else from B (into A)" />
+  </dk:datamodel>
+  <BehaviorTree ID="bin_picking">
+    <ReactiveFallback name="Root" dk:x="1500" dk:y="0">
+      <ReactiveSequence name="EmergencyStop" dk:x="130" dk:y="90" dk:description="highest priority: checked every tick">
+        <Condition ID="Expr" name="EStopPressed" dk:cond="estop" dk:x="0" dk:y="190" />
+        <Action ID="Assign" name="Freeze" dk:success="False" dk:x="260" dk:y="190" dk:description="hold the arm where it is">
+          <dk:assign location="X_target" expr="X_WE" dk:mode="expr" />
+        </Action>
+      </ReactiveSequence>
+      <ReactiveSequence name="Stopped" dk:x="650" dk:y="90">
+        <Condition ID="Expr" name="NotStarted" dk:cond="not start" dk:x="520" dk:y="190" />
+        <Action ID="Assign" name="GoHome" dk:success="False" dk:x="780" dk:y="190" dk:description="park (keeps holding an object if it has one)">
+          <dk:assign location="X_target" expr="X_home" dk:mode="expr" />
+        </Action>
+      </ReactiveSequence>
+      <Sequence name="PickAndPlace" dk:x="2860" dk:y="90">
+        <Action ID="Assign" name="GoToScanPose" dk:success="np.linalg.norm(X_WE.translation() - X_target.translation()) &lt; 0.01 and time_in_node &gt; 1.0" dk:timeout="15.0" dk:x="1040" dk:y="190" dk:description="out of the cameras' view; let objects settle">
+          <dk:assign location="X_target" expr="X_home" dk:mode="expr" />
+          <dk:assign location="gripper_cmd" expr="0.107" dk:mode="const" dk:value="0.107" />
+        </Action>
+        <Action ID="Assign" name="Scan" dk:success="scan_done == scan_request" dk:timeout="20.0" dk:x="1300" dk:y="190" dk:description="ask the GraspSelector for grasps in both bins">
+          <dk:assign location="scan_request" expr="scan_request + 1" dk:mode="expr" />
+        </Action>
+        <Fallback name="ChooseBin" dk:x="2140" dk:y="190">
+          <Sequence name="FromSameBin" dk:x="1690" dk:y="370">
+            <Condition ID="Expr" name="SameBinHasObjects" dk:cond="(cost_A if from_a else cost_B) &lt; 1e9" dk:x="1560" dk:y="550" />
+            <Action ID="Assign" name="TakeGrasp" dk:x="1820" dk:y="550">
+              <dk:assign location="X_grasp" expr="grasp_A if from_a else grasp_B" dk:mode="expr" />
+            </Action>
+          </Sequence>
+          <Sequence name="FromOtherBin" dk:x="2210" dk:y="370">
+            <Condition ID="Expr" name="OtherBinHasObjects" dk:cond="(cost_B if from_a else cost_A) &lt; 1e9" dk:x="2080" dk:y="550" />
+            <Action ID="Assign" name="SwapBins" dk:x="2340" dk:y="550" dk:description="this bin is empty: empty the other one">
+              <dk:assign location="X_grasp" expr="grasp_B if cost_B &lt; 1e9 else grasp_A" dk:mode="expr" />
+              <dk:assign location="from_a" expr="cost_B &gt;= 1e9" dk:mode="expr" />
+            </Action>
+          </Sequence>
+          <ForceFailure name="BothEmpty" dk:x="2600" dk:y="370">
+            <Action ID="Assign" name="WaitForObjects" dk:success="time_in_node &gt; 2.0" dk:x="2600" dk:y="550" />
+          </ForceFailure>
+        </Fallback>
+        <Sequence name="Pick" dk:x="3250" dk:y="190">
+          <Action ID="Assign" name="Prepick" dk:success="np.linalg.norm(X_WE.translation() - X_target.translation()) &lt; 0.01" dk:timeout="6.0" dk:x="2860" dk:y="370" dk:description="above the grasp, along its approach direction">
+            <dk:assign location="X_target" expr="X_grasp @ RigidTransform([0, 0, -0.12])" dk:mode="expr" />
+            <dk:assign location="gripper_cmd" expr="0.107" dk:mode="const" dk:value="0.107" />
+          </Action>
+          <Action ID="Assign" name="Descend" dk:success="np.linalg.norm(X_WE.translation() - X_target.translation()) &lt; 0.01" dk:timeout="3.0" dk:x="3120" dk:y="370" dk:description="move in; fails (rescan) if blocked">
+            <dk:assign location="X_target" expr="X_grasp" dk:mode="expr" />
+          </Action>
+          <Action ID="Assign" name="Close" dk:success="time_in_node &gt; 0.8" dk:x="3380" dk:y="370">
+            <dk:assign location="gripper_cmd" expr="0.0" dk:mode="const" dk:value="0.0" />
+          </Action>
+          <Condition ID="Expr" name="GraspOK" dk:cond="gripper_width &gt; 0.004" dk:x="3640" dk:y="370" dk:description="fingers stopped on something?" />
+        </Sequence>
+        <ReactiveSequence name="Carry" dk:x="4100" dk:y="190">
+          <Condition ID="Expr" name="StillHolding" dk:cond="gripper_width &gt; 0.004" dk:x="3900" dk:y="370" dk:description="re-checked every tick while carrying" />
+          <Sequence name="CarrySteps" dk:x="4290" dk:y="370">
+            <Action ID="Assign" name="Lift" dk:success="np.linalg.norm(X_WE.translation() - X_target.translation()) &lt; 0.01 or time_in_node &gt; 3.0" dk:x="4160" dk:y="550" dk:description="straight up, well above the bin walls (or as high as it gets)">
+              <dk:assign location="X_target" expr="RigidTransform(X_WE.rotation(), X_WE.translation() * [1, 1, 0] + [0, 0, 0.45])" dk:mode="expr" />
+            </Action>
+            <Action ID="Assign" name="Transfer" dk:success="np.linalg.norm(X_WE.translation() - X_target.translation()) &lt; 0.01" dk:timeout="8.0" dk:x="4420" dk:y="550">
+              <dk:assign location="X_target" expr="RigidTransform([0.07 * (picked % 3 - 1), 0, 0]) @ (X_drop_B if from_a else X_drop_A)" dk:mode="expr" />
+            </Action>
+          </Sequence>
+        </ReactiveSequence>
+        <Action ID="Assign" name="Release" dk:success="time_in_node &gt; 0.6" dk:x="4680" dk:y="190">
+          <dk:assign location="gripper_cmd" expr="0.107" dk:mode="const" dk:value="0.107" />
+          <dk:assign location="picked" expr="picked + 1" dk:mode="expr" />
+        </Action>
+      </Sequence>
+    </ReactiveFallback>
+  </BehaviorTree>
+</root>

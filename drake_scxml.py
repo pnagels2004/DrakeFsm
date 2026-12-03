@@ -1,6 +1,6 @@
 """
 Drake LeafSystem that runs a state machine straight from an SCXML file
-written by scxml_editor.py.
+written by orchestration_editor.py.
 
     from drake_scxml import ScxmlStateMachine
     fsm = builder.AddSystem(ScxmlStateMachine("machine.scxml", period=1e-3))
@@ -242,6 +242,42 @@ def _from_vector(sig: Signal, x):
     return x.copy()
 
 
+def parse_data(signals: dict, d, builtins=BUILTIN_NAMES) -> Signal:
+    """Parse one <data> element (SCXML or dk:data) into ``signals``."""
+    name = d.get("id")
+    if name in builtins:
+        raise ValueError(f"data '{name}': name is reserved for a built-in")
+    t = d.get(_dk("type"), "custom")
+    size = max(1, int(d.get(_dk("size"), "1")))
+    raw = d.get(_dk("default"))
+    where = f"data '{name}'"
+    if raw is not None:
+        default = _value_from_json(t, json.loads(raw), size, where)
+    else:  # plain SCXML: evaluate expr
+        default = _compile(d.get("expr", "None"), where)({})
+    sig = signals[name] = Signal(name, d.get(_dk("kind"), "variable"), t, size, default)
+    return sig
+
+
+def parse_assign(signals: dict, el, where, builtins=BUILTIN_NAMES) -> Assign:
+    """Parse one <assign> element (SCXML or dk:assign)."""
+    name = el.get("location", "")
+    if name in builtins:
+        raise ValueError(f"{where}: cannot assign built-in '{name}'")
+    sig = signals.get(name)
+    if sig is None:
+        raise ValueError(f"{where}: assigns undeclared signal '{name}'")
+    if sig.kind == "input":
+        raise ValueError(f"{where}: cannot assign input '{name}'")
+    where = f"{where}, '{name}'"
+    raw = el.get(_dk("value"))
+    if el.get(_dk("mode")) == "const" and raw is not None:
+        return Assign(
+            name, value=_value_from_json(sig.type, json.loads(raw), sig.size, where)
+        )
+    return Assign(name, expr=_compile(el.get("expr", "None"), where))
+
+
 class ScxmlModel:
     """Plain-python parse of an SCXML file (no Drake / Qt dependencies)."""
 
@@ -309,46 +345,132 @@ class ScxmlModel:
         )
 
     def _parse_data(self, d):
-        name = d.get("id")
-        if name in BUILTIN_NAMES:
-            raise ValueError(f"data '{name}': name is reserved for a built-in")
-        t = d.get(_dk("type"), "custom")
-        size = max(1, int(d.get(_dk("size"), "1")))
-        raw = d.get(_dk("default"))
-        where = f"data '{name}'"
-        if raw is not None:
-            default = _value_from_json(t, json.loads(raw), size, where)
-        else:  # plain SCXML: evaluate expr
-            default = _compile(d.get("expr", "None"), where)({})
-        self.signals[name] = Signal(
-            name, d.get(_dk("kind"), "variable"), t, size, default
-        )
+        parse_data(self.signals, d)
 
     def _parse_assign(self, el, where):
-        name = el.get("location", "")
-        if name in BUILTIN_NAMES:
-            raise ValueError(f"{where}: cannot assign built-in '{name}'")
-        sig = self.signals.get(name)
-        if sig is None:
-            raise ValueError(f"{where}: assigns undeclared signal '{name}'")
-        if sig.kind == "input":
-            raise ValueError(f"{where}: cannot assign input '{name}'")
-        where = f"{where}, '{name}'"
-        raw = el.get(_dk("value"))
-        if el.get(_dk("mode")) == "const" and raw is not None:
-            return Assign(
-                name, value=_value_from_json(sig.type, json.loads(raw), sig.size, where)
-            )
-        return Assign(name, expr=_compile(el.get("expr", "None"), where))
+        return parse_assign(self.signals, el, where)
 
     def of_kind(self, kind):
         return [s for s in self.signals.values() if s.kind == kind]
 
 
 # =============================================================================
-# Drake system
+# Drake systems
 # =============================================================================
-class ScxmlStateMachine(LeafSystem):
+class SignalSystem(LeafSystem):
+    """Base for systems whose ports come from a list of :class:`Signal`.
+
+    Declares one input port per input signal and one output port per output
+    signal.  Subclasses keep their own abstract state; it must hold a dict
+    with a ``"values"`` entry ({signal name: value} for outputs/variables),
+    returned by :meth:`_runtime`.  Call :meth:`_declare_signal_ports` from
+    ``__init__`` once ``self._state_index`` exists.
+    """
+
+    def __init__(self, signals: dict, abstract_ports=False, reserved=()):
+        super().__init__()
+        self._signals = signals
+        if isinstance(abstract_ports, bool):
+            self._abstract = set(signals) if abstract_ports else set()
+        else:
+            self._abstract = set(abstract_ports)
+            unknown = self._abstract - set(signals)
+            if unknown:
+                raise ValueError(f"abstract_ports: unknown signal(s) {sorted(unknown)}")
+        clash = set(reserved) & set(signals)
+        if clash:
+            raise ValueError(
+                f"Signal name(s) {sorted(clash)} clash with built-in port names"
+            )
+
+    def _of_kind(self, kind):
+        return [s for s in self._signals.values() if s.kind == kind]
+
+    def _declare_input_ports(self):
+        self._inputs = []
+        for sig in self._of_kind("input"):
+            if self._is_vector_port(sig):
+                port = self.DeclareVectorInputPort(sig.name, sig.vector_size)
+            else:
+                port = self.DeclareAbstractInputPort(sig.name, self._make_value(sig))
+            self._inputs.append((sig, port))
+
+    def _declare_output_ports(self, ticket):
+        for sig in self._of_kind("output"):
+            if self._is_vector_port(sig):
+                self.DeclareVectorOutputPort(
+                    sig.name,
+                    sig.vector_size,
+                    self._make_vector_calc(sig),
+                    prerequisites_of_calc=ticket,
+                )
+            else:
+                self.DeclareAbstractOutputPort(
+                    sig.name,
+                    lambda s=sig: self._make_value(s),
+                    self._make_abstract_calc(sig),
+                    prerequisites_of_calc=ticket,
+                )
+
+    # ------------------------------------------------------------------ ports
+    def _is_vector_port(self, sig):
+        return sig.is_vector and sig.name not in self._abstract
+
+    def _abstract_cls(self, sig):
+        if sig.type in ABSTRACT_TYPES:
+            return ABSTRACT_TYPES[sig.type]
+        return SCALAR_ABSTRACT_TYPES.get(sig.type, object)
+
+    def _make_value(self, sig):
+        return Value[self._abstract_cls(sig)](sig.default)
+
+    def _runtime(self, context):
+        return context.get_abstract_state(self._state_index).get_value()
+
+    def _default_values(self):
+        return {s.name: s.default for s in self._signals.values() if s.kind != "input"}
+
+    def get_value(self, context, name):
+        """Current value of an output or variable."""
+        return self._runtime(context)["values"][name]
+
+    def _make_vector_calc(self, sig):
+        def calc(context, out: BasicVector):
+            out.SetFromVector(_to_vector(sig, self._runtime(context)["values"][sig.name]))
+
+        return calc
+
+    def _make_abstract_calc(self, sig):
+        def calc(context, out):
+            out.set_value(self._runtime(context)["values"][sig.name])
+
+        return calc
+
+    # --------------------------------------------------------------- stepping
+    def _read_inputs(self, context):
+        ns = {}
+        for sig, port in self._inputs:
+            if not port.HasValue(context):
+                ns[sig.name] = sig.default
+            elif self._is_vector_port(sig):
+                ns[sig.name] = _from_vector(sig, port.Eval(context))
+            else:
+                ns[sig.name] = _coerce(sig, port.Eval(context))
+        return ns
+
+    def _run_assigns(self, assigns, ns, values):
+        run_assigns(self._signals, assigns, ns, values)
+
+
+def run_assigns(signals: dict, assigns, ns, values):
+    """Run assignments in order; later ones see the results of earlier ones."""
+    for a in assigns:
+        v = a.value if a.expr is None else _coerce(signals[a.signal], a.expr(ns))
+        values[a.signal] = v
+        ns[a.signal] = v
+
+
+class ScxmlStateMachine(SignalSystem):
     """See module docstring."""
 
     def __init__(self, scxml_path, period: float = 1e-3, abstract_ports=False):
@@ -357,32 +479,14 @@ class ScxmlStateMachine(LeafSystem):
             get vector ports (bool is always Value[bool]); True -> every signal gets an abstract port;
             or an iterable of signal names that should get abstract ports.
         """
-        super().__init__()
-        self.model = m = ScxmlModel(scxml_path)
-        if isinstance(abstract_ports, bool):
-            self._abstract = set(m.signals) if abstract_ports else set()
-        else:
-            self._abstract = set(abstract_ports)
-            unknown = self._abstract - set(m.signals)
-            if unknown:
-                raise ValueError(f"abstract_ports: unknown signal(s) {sorted(unknown)}")
+        m = ScxmlModel(scxml_path)
+        super().__init__(m.signals, abstract_ports, reserved=EXTRA_PORTS)
+        self.model = m
         self.set_name(m.name)
         self.state_names = list(m.states)
 
-        clash = set(EXTRA_PORTS) & set(m.signals)
-        if clash:
-            raise ValueError(
-                f"Signal name(s) {sorted(clash)} clash with built-in port names"
-            )
-
         # --- inputs ---------------------------------------------------------
-        self._inputs = []
-        for sig in m.of_kind("input"):
-            if self._is_vector_port(sig):
-                port = self.DeclareVectorInputPort(sig.name, sig.vector_size)
-            else:
-                port = self.DeclareAbstractInputPort(sig.name, self._make_value(sig))
-            self._inputs.append((sig, port))
+        self._declare_input_ports()
         self._events_port = (
             self.DeclareAbstractInputPort("events", Value[object](()))
             if m.uses_events
@@ -398,21 +502,7 @@ class ScxmlStateMachine(LeafSystem):
         ticket = {self.abstract_state_ticket(self._state_index)}
 
         # --- outputs --------------------------------------------------------
-        for sig in m.of_kind("output"):
-            if self._is_vector_port(sig):
-                self.DeclareVectorOutputPort(
-                    sig.name,
-                    sig.vector_size,
-                    self._make_vector_calc(sig),
-                    prerequisites_of_calc=ticket,
-                )
-            else:
-                self.DeclareAbstractOutputPort(
-                    sig.name,
-                    lambda s=sig: self._make_value(s),
-                    self._make_abstract_calc(sig),
-                    prerequisites_of_calc=ticket,
-                )
+        self._declare_output_ports(ticket)
         self.DeclareAbstractOutputPort(
             "active_state",
             lambda: Value[str](""),
@@ -432,22 +522,10 @@ class ScxmlStateMachine(LeafSystem):
         self.DeclareInitializationUnrestrictedUpdateEvent(self._on_initialize)
         self.DeclarePeriodicUnrestrictedUpdateEvent(period, 0.0, self._on_step)
 
-    # ------------------------------------------------------------------ ports
-    def _is_vector_port(self, sig):
-        return sig.is_vector and sig.name not in self._abstract
-
-    def _abstract_cls(self, sig):
-        if sig.type in ABSTRACT_TYPES:
-            return ABSTRACT_TYPES[sig.type]
-        return SCALAR_ABSTRACT_TYPES.get(sig.type, object)
-
-    def _make_value(self, sig):
-        return Value[self._abstract_cls(sig)](sig.default)
-
     # ------------------------------------------------------------------ state
     def _default_fsm_state(self):
         m = self.model
-        values = {s.name: s.default for s in m.signals.values() if s.kind != "input"}
+        values = self._default_values()
         # Pre-apply constant entry assignments of the initial state so the
         # default context already looks sensible before initialization.
         for a in m.states[m.initial].onentry:
@@ -456,40 +534,12 @@ class ScxmlStateMachine(LeafSystem):
         return {"active": m.initial, "entry_time": 0.0, "values": values}
 
     def _fsm(self, context):
-        return context.get_abstract_state(self._state_index).get_value()
+        return self._runtime(context)
 
     def get_active_state(self, context) -> str:
         return self._fsm(context)["active"]
 
-    def get_value(self, context, name):
-        """Current value of an output or variable."""
-        return self._fsm(context)["values"][name]
-
-    # ---------------------------------------------------------------- outputs
-    def _make_vector_calc(self, sig):
-        def calc(context, out: BasicVector):
-            out.SetFromVector(_to_vector(sig, self._fsm(context)["values"][sig.name]))
-
-        return calc
-
-    def _make_abstract_calc(self, sig):
-        def calc(context, out):
-            out.set_value(self._fsm(context)["values"][sig.name])
-
-        return calc
-
     # --------------------------------------------------------------- stepping
-    def _read_inputs(self, context):
-        ns = {}
-        for sig, port in self._inputs:
-            if not port.HasValue(context):
-                ns[sig.name] = sig.default
-            elif self._is_vector_port(sig):
-                ns[sig.name] = _from_vector(sig, port.Eval(context))
-            else:
-                ns[sig.name] = _coerce(sig, port.Eval(context))
-        return ns
-
     def _namespace(self, context, fsm):
         t = context.get_time()
         ns = dict(fsm["values"])
@@ -498,16 +548,6 @@ class ScxmlStateMachine(LeafSystem):
         ns["context_time"] = context.get_time()
         ns["time_in_state"] = t - fsm["entry_time"]
         return ns
-
-    def _run_assigns(self, assigns, ns, values):
-        for a in assigns:
-            v = (
-                a.value
-                if a.expr is None
-                else _coerce(self.model.signals[a.signal], a.expr(ns))
-            )
-            values[a.signal] = v
-            ns[a.signal] = v  # later assigns see earlier ones
 
     def _enter(self, name, ns, values, t):
         ns["time_in_state"] = 0.0
@@ -518,11 +558,7 @@ class ScxmlStateMachine(LeafSystem):
         fsm = {
             "active": self.model.initial,
             "entry_time": context.get_time(),
-            "values": {
-                s.name: s.default
-                for s in self.model.signals.values()
-                if s.kind != "input"
-            },
+            "values": self._default_values(),
         }
         ns = self._namespace(context, fsm)
         new = self._enter(
@@ -550,3 +586,12 @@ class ScxmlStateMachine(LeafSystem):
             state.get_mutable_abstract_state(self._state_index).set_value(new)
             return EventStatus.Succeeded()
         return EventStatus.DidNothing()
+
+
+def load_system(path, period: float = 1e-3, **kw):
+    """ScxmlStateMachine or BehaviorTreeSystem, depending on the file's root tag."""
+    if _local(ET.parse(path).getroot().tag) == "scxml":
+        return ScxmlStateMachine(path, period=period, **kw)
+    from drake_bt import BehaviorTreeSystem
+
+    return BehaviorTreeSystem(path, period=period, **kw)
