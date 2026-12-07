@@ -25,7 +25,8 @@ Workflow
                 Drag from the purple dot on a state's header (or Shift+drag the
                 state) onto another state to create a transition.
                 Double-click a transition to edit its condition.
-                Mouse wheel = zoom, right-drag = pan, Delete = remove selection.
+                Mouse wheel or Ctrl+Up/Down = zoom, right-drag or arrows = pan,
+                Delete = remove selection.
 * Right panel - inspector: what each state sets its outputs / variables to on entry.
 * Live view   - Ctrl+L (or `--live [values.json]`): follows a running simulation
                 through the snapshots DrakeMap's drake_probe.run_debug() writes to
@@ -1819,7 +1820,9 @@ class CanvasScene(QtWidgets.QGraphicsScene):
     def __init__(self, doc: "Document"):
         super().__init__()
         self.doc = doc
-        self.setSceneRect(-5000, -5000, 10000, 10000)
+        # Large enough that even at minimum zoom (0.15) it is wider than any screen;
+        # otherwise Qt centres the scene and the diagram jumps when panels toggle.
+        self.setSceneRect(-25000, -25000, 50000, 50000)
         self._temp = None
         self._conn_src = None
         self._conn_start = QPointF()
@@ -2031,12 +2034,52 @@ class StateView(QtWidgets.QGraphicsView):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._pan = None
+        self._origin = None
 
-    def wheelEvent(self, e):
-        f = 1.15 ** (e.angleDelta().y() / 120)
+    def _window_origin(self):
+        return self.viewport().mapTo(self.window(), QtCore.QPoint(0, 0))
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._origin = self._window_origin()
+
+    def resizeEvent(self, e):
+        # When side panels are shown / hidden the canvas grows or shrinks on that
+        # side. Scroll by the same amount so the diagram stays put on screen
+        # instead of jumping along with the viewport's top-left corner.
+        super().resizeEvent(e)
+        origin = self._window_origin()
+        if self._origin is not None and origin != self._origin:
+            d = origin - self._origin
+            hs, vs = self.horizontalScrollBar(), self.verticalScrollBar()
+            hs.setValue(hs.value() + d.x())
+            vs.setValue(vs.value() + d.y())
+        self._origin = origin
+
+    def _zoom(self, f):
         z = self.transform().m11() * f
         if 0.15 < z < 4:
             self.scale(f, f)
+
+    def wheelEvent(self, e):
+        self._zoom(1.15 ** (e.angleDelta().y() / 120))
+
+    def keyPressEvent(self, e):
+        # Ctrl+Up / Ctrl+Down zoom around the view centre; plain arrows still pan.
+        key = e.key()
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier and key in (
+            Qt.Key.Key_Up,
+            Qt.Key.Key_Down,
+        ):
+            anchor = self.transformationAnchor()
+            self.setTransformationAnchor(
+                QtWidgets.QGraphicsView.ViewportAnchor.AnchorViewCenter
+            )
+            self._zoom(1.15 if key == Qt.Key.Key_Up else 1 / 1.15)
+            self.setTransformationAnchor(anchor)
+            e.accept()
+            return
+        super().keyPressEvent(e)
 
     _PAN_BUTTONS = (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton)
 
@@ -3409,7 +3452,7 @@ class Inspector(QtWidgets.QScrollArea):
         "•  drag the purple dot — connect states\n"
         "•  double-click state — rename\n"
         "•  double-click arrow — edit condition\n"
-        "•  wheel — zoom,  right-drag — pan\n"
+        "•  wheel / Ctrl+↑↓ — zoom,  right-drag / arrows — pan\n"
         "•  F — fit view,  Del — delete",
         "bt": "Select a node on the canvas.\n\n"
         "•  A / right-click — add a node\n"
@@ -3419,7 +3462,7 @@ class Inspector(QtWidgets.QScrollArea):
         "•  children run left to right (the numbers on the links)\n"
         "•  L — auto-layout,  F — fit view\n"
         "•  double-click — rename,  Del — delete\n"
-        "•  wheel — zoom,  right-drag — pan",
+        "•  wheel / Ctrl+↑↓ — zoom,  right-drag / arrows — pan",
     }
 
     def set_mode(self, mode):
