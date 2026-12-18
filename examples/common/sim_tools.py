@@ -86,6 +86,12 @@ def add_common_arguments(ap: argparse.ArgumentParser):
         "Live view, Ctrl+L, and the DrakeMap viewer) and write the system diagram SVG",
     )
     ap.add_argument(
+        "--lightdebug",
+        action="store_true",
+        help="like --debug, but only publish the state machine's active state and its "
+        "index (the behaviour tree's status): cheap, keeps the real-time rate steady",
+    )
+    ap.add_argument(
         "--debug-period", type=float, default=0.2, help="sim seconds between snapshots"
     )
 
@@ -100,7 +106,7 @@ def import_drake_probe():
         import drake_probe
     except ImportError:
         sys.exit(
-            "--debug needs drake_probe.py from DrakeMap "
+            "--debug / --lightdebug need drake_probe.py from DrakeMap "
             "(https://github.com/pnagels2004/DrakeMap). Clone it next to this repository "
             "or set DRAKEMAP_DIR to its folder."
         )
@@ -130,20 +136,29 @@ def run(simulator, meshcat: Meshcat | None, args, name: str, svg_dir: Path, skip
     ~/.cache/drake_diagram_viewer/<name>.values.json: the editor's Live view
     (Ctrl+L) and DrakeMap's viewer read that file.  ``skip`` lists systems
     whose ports must not be evaluated for that (cameras: rendering is slow).
+    With ``args.lightdebug`` only the orchestrator's state (active_state and
+    active_state_index, or the behaviour tree's status) is published, so the
+    real-time rate does not dip.
     """
     context = simulator.get_mutable_context()
     end = args.duration if args.duration is not None else float("inf")
     publish = None
-    if args.debug:
+    light = getattr(args, "lightdebug", False)
+    debug = args.debug or light
+    if debug:
         probe = import_drake_probe()
         write_diagram_svg(simulator.get_system(), svg_dir / f"{name}.svg")
         path = probe.values_path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        print(f"[debug] publishing port values every {args.debug_period:g} s to {path}")
+        what = "the orchestrator state" if light else "port values"
+        print(f"[debug] publishing {what} every {args.debug_period:g} s to {path}")
         print("        open the orchestrator in orchestration_editor.py and press Ctrl+L")
 
         def publish():
-            data = probe.snapshot(simulator.get_system(), context, skip)
+            if light:
+                data = probe.light_snapshot(simulator.get_system(), context)
+            else:
+                data = probe.snapshot(simulator.get_system(), context, skip)
             data["period"] = float(args.debug_period)
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_text(json.dumps(data, default=str, separators=(",", ":")))
@@ -152,7 +167,7 @@ def run(simulator, meshcat: Meshcat | None, args, name: str, svg_dir: Path, skip
         publish()
     if meshcat is not None:
         meshcat.AddButton("Stop simulation", "Escape")
-    next_publish = context.get_time() + (args.debug_period if args.debug else 0)
+    next_publish = context.get_time() + (args.debug_period if debug else 0)
     try:
         t = context.get_time()
         while t < end:

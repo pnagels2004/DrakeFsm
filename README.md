@@ -361,6 +361,12 @@ The cameras and the grasp selector are not probed, because that would render
 images on every snapshot. `drake_probe.py` is looked up in `$DRAKEMAP_DIR`,
 then in a `DrakeMap` checkout next to this repository.
 
+If the full snapshots make the real-time rate dip, use `--lightdebug` instead:
+it only publishes the state machine's `active_state` and `active_state_index`
+(for the behaviour tree: `tree_status`, `running_leaves`, `node_status_packed`).
+That is all the editor's Live view needs; DrakeMap's inspector then only shows
+those ports.
+
 ### Options (both scripts)
 
 | Option | Effect |
@@ -374,6 +380,7 @@ then in a `DrakeMap` checkout next to this repository.
 | `--period P` | orchestrator step / tick period (default 0.01 s) |
 | `--headless` | no Meshcat; starts at once and runs as fast as possible |
 | `--debug`, `--debug-period` | live values for the editor and DrakeMap (see above) |
+| `--lightdebug` | like `--debug`, but only the orchestrator state (cheap) |
 
 ### Signals
 
