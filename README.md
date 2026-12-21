@@ -12,6 +12,12 @@ run it as a [Drake](https://drake.mit.edu/) `LeafSystem` in a simulation.
 > It has **only been tested on Fedora Linux**. Other distributions, macOS and
 > Windows may or may not work.
 
+> [!NOTE]
+> This is an independent project. It is **not affiliated with, endorsed by,
+> or supported by** MIT, the Drake project, the Robot Locomotion Group, or
+> Toyota Research Institute (or Toyota). "Drake" is used here only to say
+> which simulator this code works with.
+
 ## What's in here
 
 | File | Purpose |
@@ -406,3 +412,9 @@ Both orchestrators use the same signals (the tree also has `estop`):
 ```bash
 python -m unittest discover tests      # or: pytest tests  (~1 min)
 ```
+
+## License
+
+DrakeFsm is released under the [BSD 3-Clause License](LICENSE), the same
+license as Drake. Drake itself and the other dependencies keep their own
+licenses.
